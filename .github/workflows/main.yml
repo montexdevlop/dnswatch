@@ -28,7 +28,6 @@ jobs:
 
       - name: Create project files
         run: |
-          mkdir -p app/src/main/java/com/dnswatch
           cat > settings.gradle.kts <<'DNSWATCH_EOF'
           pluginManagement {
               repositories {
@@ -59,6 +58,7 @@ jobs:
           android.nonTransitiveRClass=true
           kotlin.code.style=official
           DNSWATCH_EOF
+          mkdir -p app
           cat > app/build.gradle.kts <<'DNSWATCH_EOF'
           plugins {
               id("com.android.application")
@@ -92,6 +92,7 @@ jobs:
               }
           }
           DNSWATCH_EOF
+          mkdir -p app/src/main
           cat > app/src/main/AndroidManifest.xml <<'DNSWATCH_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
@@ -102,8 +103,10 @@ jobs:
 
               <application
                   android:allowBackup="false"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
                   android:label="DnsWatch"
-                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  android:theme="@style/AppTheme">
 
                   <activity
                       android:name=".MainActivity"
@@ -125,6 +128,7 @@ jobs:
               </application>
           </manifest>
           DNSWATCH_EOF
+          mkdir -p app/src/main/java/com/dnswatch
           cat > app/src/main/java/com/dnswatch/DnsLog.kt <<'DNSWATCH_EOF'
           package com.dnswatch
 
@@ -162,6 +166,7 @@ jobs:
               }
           }
           DNSWATCH_EOF
+          mkdir -p app/src/main/java/com/dnswatch
           cat > app/src/main/java/com/dnswatch/DnsVpnService.kt <<'DNSWATCH_EOF'
           package com.dnswatch
 
@@ -545,38 +550,60 @@ jobs:
               b[o + 3] = v.toByte()
           }
           DNSWATCH_EOF
+          mkdir -p app/src/main/java/com/dnswatch
           cat > app/src/main/java/com/dnswatch/MainActivity.kt <<'DNSWATCH_EOF'
           package com.dnswatch
 
           import android.app.Activity
+          import android.content.ClipData
+          import android.content.ClipboardManager
           import android.content.Intent
+          import android.content.res.ColorStateList
           import android.graphics.Color
           import android.graphics.Typeface
+          import android.graphics.drawable.ColorDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.RippleDrawable
           import android.net.VpnService
           import android.os.Bundle
           import android.os.Handler
           import android.os.Looper
           import android.text.Editable
+          import android.text.SpannableStringBuilder
+          import android.text.Spanned
+          import android.text.TextUtils
           import android.text.TextWatcher
+          import android.text.style.ForegroundColorSpan
+          import android.view.Gravity
           import android.view.View
           import android.view.ViewGroup
           import android.widget.BaseAdapter
-          import android.widget.Button
           import android.widget.EditText
+          import android.widget.FrameLayout
           import android.widget.LinearLayout
           import android.widget.ListView
           import android.widget.TextView
+          import android.widget.Toast
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
 
           class MainActivity : Activity() {
 
-              private lateinit var btn: Button
+              private val cCard = Color.parseColor("#16161A")
+              private val cStroke = Color.parseColor("#2A2A31")
+              private val cRed = Color.parseColor("#E5252A")
+              private val cRedDark = Color.parseColor("#8F1A1E")
+              private val cText = Color.parseColor("#F2F2F4")
+              private val cMuted = Color.parseColor("#8A8A93")
+
+              private lateinit var btn: TextView
               private lateinit var status: TextView
+              private lateinit var stats: TextView
               private lateinit var filter: EditText
               private lateinit var adapter: RowAdapter
               private var shown: List<DnsEntry> = emptyList()
+              private var lastRunning: Boolean? = null
               private val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
               private val handler = Handler(Looper.getMainLooper())
@@ -591,29 +618,60 @@ jobs:
 
                   val root = LinearLayout(this)
                   root.orientation = LinearLayout.VERTICAL
-                  root.setPadding(dp(12), dp(8), dp(12), dp(8))
+                  root.setPadding(dp(16), dp(14), dp(16), dp(8))
+
+                  // --- шапка
+                  val header = LinearLayout(this)
+                  header.orientation = LinearLayout.HORIZONTAL
+                  header.gravity = Gravity.CENTER_VERTICAL
 
                   val title = TextView(this)
-                  title.text = "DnsWatch"
-                  title.textSize = 22f
+                  val sb = SpannableStringBuilder("DnsWatch")
+                  sb.setSpan(ForegroundColorSpan(cRed), 0, 3, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  sb.setSpan(ForegroundColorSpan(cText), 3, 8, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  title.text = sb
+                  title.textSize = 26f
                   title.setTypeface(Typeface.DEFAULT_BOLD)
 
                   status = TextView(this)
-                  status.textSize = 13f
+                  status.textSize = 11f
+                  status.letterSpacing = 0.08f
+                  status.setTypeface(Typeface.DEFAULT_BOLD)
+                  status.setPadding(dp(10), dp(5), dp(10), dp(5))
 
+                  header.addView(
+                      title,
+                      LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  )
+                  header.addView(status)
+
+                  stats = TextView(this)
+                  stats.textSize = 13f
+                  stats.setTextColor(cMuted)
+
+                  // --- кнопки
                   val bar = LinearLayout(this)
                   bar.orientation = LinearLayout.HORIZONTAL
-                  btn = Button(this)
+                  btn = makeButton()
                   btn.setOnClickListener { toggle() }
-                  val clear = Button(this)
+                  val clear = makeButton()
                   clear.text = "Очистить"
+                  styleButton(clear, false, cMuted, cStroke)
                   clear.setOnClickListener { DnsLog.clear() }
-                  bar.addView(btn)
-                  bar.addView(clear)
+                  bar.addView(btn, LinearLayout.LayoutParams(0, dp(50), 1f))
+                  val clearLp = LinearLayout.LayoutParams(dp(112), dp(50))
+                  clearLp.leftMargin = dp(10)
+                  bar.addView(clear, clearLp)
 
+                  // --- фильтр
                   filter = EditText(this)
                   filter.hint = "Фильтр: домен или приложение"
+                  filter.setHintTextColor(Color.parseColor("#5E5E66"))
+                  filter.setTextColor(cText)
+                  filter.textSize = 15f
                   filter.setSingleLine(true)
+                  filter.background = shape(cCard, 12, cStroke, 1)
+                  filter.setPadding(dp(14), dp(12), dp(14), dp(12))
                   filter.addTextChangedListener(object : TextWatcher {
                       override fun afterTextChanged(s: Editable?) {
                           refresh()
@@ -623,16 +681,46 @@ jobs:
                       override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                   })
 
+                  // --- список
                   val list = ListView(this)
+                  list.divider = null
+                  list.dividerHeight = 0
+                  list.selector = ColorDrawable(Color.TRANSPARENT)
+                  list.isVerticalScrollBarEnabled = false
+                  list.clipToPadding = false
+                  list.setPadding(0, dp(8), 0, dp(8))
                   adapter = RowAdapter()
                   list.adapter = adapter
+                  list.setOnItemClickListener { _, _, position, _ -> copyDomain(position) }
 
-                  root.addView(title)
-                  root.addView(status)
-                  root.addView(bar)
-                  root.addView(filter)
+                  val emptyText = TextView(this)
+                  emptyText.text = "Ничего нет\nНажми «Запустить» и открой любое приложение"
+                  emptyText.setTextColor(cMuted)
+                  emptyText.textSize = 15f
+                  emptyText.gravity = Gravity.CENTER
+                  emptyText.visibility = View.GONE
+                  list.emptyView = emptyText
+
+                  root.addView(header)
+                  root.addView(stats)
+                  val barLp = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT
+                  )
+                  barLp.topMargin = dp(14)
+                  root.addView(bar, barLp)
+                  val filterLp = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT
+                  )
+                  filterLp.topMargin = dp(12)
+                  root.addView(filter, filterLp)
                   root.addView(
                       list,
+                      LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                  )
+                  root.addView(
+                      emptyText,
                       LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
                   )
                   setContentView(root)
@@ -641,6 +729,7 @@ jobs:
               override fun onResume() {
                   super.onResume()
                   DnsLog.listener = { handler.post { scheduleRefresh() } }
+                  lastRunning = null
                   refresh()
               }
 
@@ -665,9 +754,26 @@ jobs:
                       it.domain.lowercase().contains(q) || it.app.lowercase().contains(q)
                   }
                   adapter.notifyDataSetChanged()
-                  btn.text = if (DnsLog.running) "Остановить" else "Запустить"
-                  status.text = (if (DnsLog.running) "● Работает" else "○ Остановлено") +
-                          " · записей: " + all.size
+
+                  val running = DnsLog.running
+                  if (lastRunning != running) {
+                      lastRunning = running
+                      if (running) {
+                          btn.text = "Остановить"
+                          styleButton(btn, false, cRed, cRed)
+                          status.text = "● РАБОТАЕТ"
+                          status.setTextColor(cRed)
+                          status.background = shape(Color.argb(40, 229, 37, 42), 20, 0, 0)
+                      } else {
+                          btn.text = "Запустить"
+                          styleButton(btn, true, Color.WHITE, cRed)
+                          status.text = "○ ОСТАНОВЛЕНО"
+                          status.setTextColor(cMuted)
+                          status.background = shape(cCard, 20, cStroke, 1)
+                      }
+                  }
+                  val domains = all.map { it.domain }.toSet().size
+                  stats.text = all.size.toString() + " запросов · " + domains + " доменов"
               }
 
               private fun toggle() {
@@ -688,21 +794,95 @@ jobs:
                   startService(Intent(this, DnsVpnService::class.java))
               }
 
+              private fun copyDomain(position: Int) {
+                  if (position < 0 || position >= shown.size) return
+                  val d = shown[position].domain
+                  val cm = getSystemService(ClipboardManager::class.java)
+                  cm.setPrimaryClip(ClipData.newPlainText("domain", d))
+                  Toast.makeText(this, "Скопировано: " + d, Toast.LENGTH_SHORT).show()
+              }
+
+              // ------------------------------------------------------------------ оформление
+
               private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-              private fun makeRow(): LinearLayout {
-                  val row = LinearLayout(this)
-                  row.orientation = LinearLayout.VERTICAL
-                  row.setPadding(dp(4), dp(6), dp(4), dp(6))
+              private fun shape(color: Int, radiusDp: Int, strokeColor: Int, strokeDp: Int): GradientDrawable {
+                  val g = GradientDrawable()
+                  g.shape = GradientDrawable.RECTANGLE
+                  g.cornerRadius = dp(radiusDp).toFloat()
+                  g.setColor(color)
+                  if (strokeDp > 0) g.setStroke(dp(strokeDp), strokeColor)
+                  return g
+              }
+
+              private fun makeButton(): TextView {
+                  val v = TextView(this)
+                  v.gravity = Gravity.CENTER
+                  v.textSize = 16f
+                  v.setTypeface(Typeface.DEFAULT_BOLD)
+                  v.isClickable = true
+                  return v
+              }
+
+              private fun styleButton(v: TextView, filled: Boolean, textColor: Int, accent: Int) {
+                  val bg = if (filled) shape(accent, 14, 0, 0) else shape(Color.TRANSPARENT, 14, accent, 1)
+                  val mask = shape(Color.BLACK, 14, 0, 0)
+                  v.background = RippleDrawable(ColorStateList.valueOf(Color.argb(50, 255, 255, 255)), bg, mask)
+                  v.setTextColor(textColor)
+              }
+
+              private fun badgeColor(type: String): Int = when (type) {
+                  "A" -> cRed
+                  "AAAA" -> cRedDark
+                  "HTTPS", "SVCB" -> Color.parseColor("#3A3A42")
+                  else -> Color.parseColor("#2A2A31")
+              }
+
+              private fun makeRow(): FrameLayout {
+                  val outer = FrameLayout(this)
+                  outer.setPadding(0, dp(4), 0, dp(4))
+
+                  val card = LinearLayout(this)
+                  card.orientation = LinearLayout.HORIZONTAL
+                  card.gravity = Gravity.CENTER_VERTICAL
+                  card.background = shape(cCard, 14, cStroke, 1)
+                  card.setPadding(dp(12), dp(12), dp(12), dp(12))
+
+                  val badge = TextView(this)
+                  badge.gravity = Gravity.CENTER
+                  badge.textSize = 11f
+                  badge.setTypeface(Typeface.DEFAULT_BOLD)
+                  badge.setTextColor(Color.WHITE)
+                  badge.minWidth = dp(52)
+                  badge.setPadding(dp(6), dp(6), dp(6), dp(6))
+
+                  val block = LinearLayout(this)
+                  block.orientation = LinearLayout.VERTICAL
                   val t1 = TextView(this)
                   t1.textSize = 15f
                   t1.setTypeface(Typeface.DEFAULT_BOLD)
+                  t1.setTextColor(cText)
+                  t1.maxLines = 2
+                  t1.ellipsize = TextUtils.TruncateAt.END
                   val t2 = TextView(this)
                   t2.textSize = 12f
-                  t2.setTextColor(Color.GRAY)
-                  row.addView(t1)
-                  row.addView(t2)
-                  return row
+                  t2.setTextColor(cMuted)
+                  block.addView(t1)
+                  block.addView(t2)
+
+                  card.addView(badge)
+                  val blockLp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  blockLp.leftMargin = dp(12)
+                  card.addView(block, blockLp)
+
+                  outer.addView(
+                      card,
+                      FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT
+                      )
+                  )
+                  return outer
               }
 
               inner class RowAdapter : BaseAdapter() {
@@ -710,15 +890,74 @@ jobs:
                   override fun getItem(position: Int): Any = shown[position]
                   override fun getItemId(position: Int): Long = position.toLong()
                   override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-                      val v = convertView as? LinearLayout ?: makeRow()
+                      val v = convertView as? FrameLayout ?: makeRow()
                       val e = shown[position]
-                      (v.getChildAt(0) as TextView).text = e.domain
-                      (v.getChildAt(1) as TextView).text =
-                          fmt.format(Date(e.time)) + " · " + e.type + " · " + e.app
+                      val card = v.getChildAt(0) as LinearLayout
+                      val badge = card.getChildAt(0) as TextView
+                      val block = card.getChildAt(1) as LinearLayout
+                      badge.text = e.type
+                      badge.background = shape(badgeColor(e.type), 8, 0, 0)
+                      (block.getChildAt(0) as TextView).text = e.domain
+                      (block.getChildAt(1) as TextView).text =
+                          fmt.format(Date(e.time)) + "  ·  " + e.app
                       return v
                   }
               }
           }
+          DNSWATCH_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'DNSWATCH_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#00000000"
+                  android:pathData="M28,48 a20,20 0 1,0 40,0 a20,20 0 1,0 -40,0"
+                  android:strokeColor="#E5252A"
+                  android:strokeWidth="6" />
+              <path
+                  android:fillColor="#E5252A"
+                  android:pathData="M43,48 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0" />
+              <path
+                  android:fillColor="#00000000"
+                  android:pathData="M62,62 L76,76"
+                  android:strokeColor="#E5252A"
+                  android:strokeLineCap="round"
+                  android:strokeWidth="7" />
+          </vector>
+          DNSWATCH_EOF
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'DNSWATCH_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          DNSWATCH_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/colors.xml <<'DNSWATCH_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg">#0B0B0D</color>
+              <color name="icon_bg">#0B0B0D</color>
+              <color name="red">#E5252A</color>
+          </resources>
+          DNSWATCH_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'DNSWATCH_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+                  <item name="android:colorAccent">@color/red</item>
+                  <item name="android:colorControlActivated">@color/red</item>
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@color/bg</item>
+                  <item name="android:navigationBarColor">@color/bg</item>
+              </style>
+          </resources>
           DNSWATCH_EOF
 
       - name: Build debug APK
