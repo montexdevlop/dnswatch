@@ -1,0 +1,740 @@
+name: Build DnsWatch APK
+
+# Весь проект лежит прямо в этом файле: при каждой сборке он разворачивается
+# в нужные папки, собирается и выкладывается в Releases как готовый APK.
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/dnswatch
+          cat > settings.gradle.kts <<'DNSWATCH_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DnsWatch"
+          include(":app")
+          DNSWATCH_EOF
+          cat > build.gradle.kts <<'DNSWATCH_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          DNSWATCH_EOF
+          cat > gradle.properties <<'DNSWATCH_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          DNSWATCH_EOF
+          cat > app/build.gradle.kts <<'DNSWATCH_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.dnswatch"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.dnswatch"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          DNSWATCH_EOF
+          cat > app/src/main/AndroidManifest.xml <<'DNSWATCH_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="DnsWatch"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".DnsVpnService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          DNSWATCH_EOF
+          cat > app/src/main/java/com/dnswatch/DnsLog.kt <<'DNSWATCH_EOF'
+          package com.dnswatch
+
+          data class DnsEntry(
+              val time: Long,
+              val app: String,
+              val domain: String,
+              val type: String
+          )
+
+          object DnsLog {
+              private const val MAX = 3000
+              private val lock = Any()
+              private val items = ArrayList<DnsEntry>()
+
+              @Volatile
+              var listener: (() -> Unit)? = null
+
+              @Volatile
+              var running: Boolean = false
+
+              fun add(e: DnsEntry) {
+                  synchronized(lock) {
+                      items.add(0, e)
+                      if (items.size > MAX) items.removeAt(items.size - 1)
+                  }
+                  listener?.invoke()
+              }
+
+              fun snapshot(): List<DnsEntry> = synchronized(lock) { ArrayList(items) }
+
+              fun clear() {
+                  synchronized(lock) { items.clear() }
+                  listener?.invoke()
+              }
+          }
+          DNSWATCH_EOF
+          cat > app/src/main/java/com/dnswatch/DnsVpnService.kt <<'DNSWATCH_EOF'
+          package com.dnswatch
+
+          import android.content.Intent
+          import android.net.ConnectivityManager
+          import android.net.NetworkCapabilities
+          import android.net.VpnService
+          import android.os.ParcelFileDescriptor
+          import android.system.OsConstants
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.Inet4Address
+          import java.net.InetAddress
+          import java.net.InetSocketAddress
+          import java.util.concurrent.Executors
+
+          /**
+           * VPN, который заворачивает в туннель ТОЛЬКО DNS-запросы (один фиктивный адрес DNS-сервера).
+           * Запросы логируются и пересылаются настоящему DNS-серверу сети. Остальной трафик идёт мимо VPN.
+           */
+          class DnsVpnService : VpnService() {
+
+              companion object {
+                  const val ACTION_STOP = "com.dnswatch.STOP"
+                  private const val LOCAL_ADDR = "10.111.222.1"
+                  private const val FAKE_DNS = "10.111.222.2"
+              }
+
+              private var tun: ParcelFileDescriptor? = null
+
+              @Volatile
+              private var active = false
+              private val pool = Executors.newFixedThreadPool(8)
+              private var cachedUpstream: InetAddress? = null
+              private var cachedAt = 0L
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopVpn()
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (!active) startVpn()
+                  return START_NOT_STICKY
+              }
+
+              private fun startVpn() {
+                  try {
+                      val fd = Builder()
+                          .setSession("DnsWatch")
+                          .setMtu(1500)
+                          .addAddress(LOCAL_ADDR, 32)
+                          .addDnsServer(FAKE_DNS)
+                          .addRoute(FAKE_DNS, 32)
+                          .establish()
+                      if (fd == null) {
+                          stopSelf()
+                          return
+                      }
+                      tun = fd
+                      active = true
+                      DnsLog.running = true
+                      DnsLog.listener?.invoke()
+                      Thread { loop(fd) }.start()
+                  } catch (e: Exception) {
+                      stopSelf()
+                  }
+              }
+
+              private fun stopVpn() {
+                  if (!active && tun == null) return
+                  active = false
+                  DnsLog.running = false
+                  try {
+                      tun?.close()
+                  } catch (e: Exception) {
+                  }
+                  tun = null
+                  DnsLog.listener?.invoke()
+              }
+
+              override fun onRevoke() {
+                  stopVpn()
+                  super.onRevoke()
+              }
+
+              override fun onDestroy() {
+                  stopVpn()
+                  pool.shutdownNow()
+                  super.onDestroy()
+              }
+
+              // ---------------------------------------------------------------- чтение пакетов из туннеля
+
+              private fun loop(fd: ParcelFileDescriptor) {
+                  val input = FileInputStream(fd.fileDescriptor)
+                  val output = FileOutputStream(fd.fileDescriptor)
+                  val buf = ByteArray(32767)
+                  try {
+                      while (active) {
+                          val n = input.read(buf)
+                          if (n > 0) {
+                              handlePacket(buf.copyOf(n), output)
+                          } else {
+                              Thread.sleep(10)
+                          }
+                      }
+                  } catch (e: Exception) {
+                  } finally {
+                      stopVpn()
+                  }
+              }
+
+              private fun handlePacket(p: ByteArray, out: FileOutputStream) {
+                  if (p.size < 20) return
+                  val version = (p[0].toInt() shr 4) and 0xF
+                  if (version != 4) return
+                  val ihl = (p[0].toInt() and 0xF) * 4
+                  if (ihl < 20 || p.size < ihl + 8) return
+                  val proto = p[9].toInt() and 0xFF
+
+                  if (proto == 17) {
+                      val srcPort = u16(p, ihl)
+                      val dstPort = u16(p, ihl + 2)
+                      val udpLen = u16(p, ihl + 4)
+                      if (dstPort != 53) return
+                      val payloadLen = minOf(udpLen - 8, p.size - ihl - 8)
+                      if (payloadLen <= 0) return
+                      val query = p.copyOfRange(ihl + 8, ihl + 8 + payloadLen)
+                      val srcIp = p.copyOfRange(12, 16)
+                      val dstIp = p.copyOfRange(16, 20)
+                      pool.execute { handleDns(query, srcIp, dstIp, srcPort, dstPort, out) }
+                  } else if (proto == 6 && p.size >= ihl + 20) {
+                      // TCP (например DNS-over-TLS или DNS по TCP): сразу отвечаем RST,
+                      // чтобы система не ждала таймаут и откатилась на обычный UDP-DNS.
+                      sendRst(p, ihl, out)
+                  }
+              }
+
+              // ---------------------------------------------------------------- обработка DNS
+
+              private fun handleDns(
+                  query: ByteArray,
+                  srcIp: ByteArray,
+                  dstIp: ByteArray,
+                  srcPort: Int,
+                  dstPort: Int,
+                  out: FileOutputStream
+              ) {
+                  val q = parseQuestion(query)
+                  if (q != null) {
+                      val app = resolveApp(srcIp, srcPort, dstIp, dstPort)
+                      DnsLog.add(DnsEntry(System.currentTimeMillis(), app, q.first, q.second))
+                  }
+
+                  var response: ByteArray? = null
+                  try {
+                      DatagramSocket().use { s ->
+                          protect(s)
+                          s.soTimeout = 4000
+                          val up = upstream()
+                          s.send(DatagramPacket(query, query.size, up, 53))
+                          val rb = ByteArray(4096)
+                          val rp = DatagramPacket(rb, rb.size)
+                          s.receive(rp)
+                          response = rb.copyOf(rp.length)
+                      }
+                  } catch (e: Exception) {
+                  }
+
+                  val resp = response ?: return
+                  try {
+                      writeUdp(out, srcIp, dstIp, srcPort, dstPort, resp)
+                  } catch (e: Exception) {
+                  }
+              }
+
+              /** DNS-сервер реальной (не VPN) сети. */
+              private fun upstream(): InetAddress {
+                  val now = System.currentTimeMillis()
+                  val c = cachedUpstream
+                  if (c != null && now - cachedAt < 5000) return c
+
+                  var found: InetAddress? = null
+                  try {
+                      val cm = getSystemService(ConnectivityManager::class.java)
+                      for (n in cm.allNetworks) {
+                          val caps = cm.getNetworkCapabilities(n) ?: continue
+                          if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                          if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                          val lp = cm.getLinkProperties(n) ?: continue
+                          val d = lp.dnsServers.firstOrNull { it is Inet4Address } ?: lp.dnsServers.firstOrNull()
+                          if (d != null) {
+                              found = d
+                              break
+                          }
+                      }
+                  } catch (e: Exception) {
+                  }
+                  val res = found ?: InetAddress.getByName("8.8.8.8")
+                  cachedUpstream = res
+                  cachedAt = now
+                  return res
+              }
+
+              /** Какое приложение отправило запрос (по возможности). */
+              private fun resolveApp(srcIp: ByteArray, srcPort: Int, dstIp: ByteArray, dstPort: Int): String {
+                  try {
+                      val cm = getSystemService(ConnectivityManager::class.java)
+                      val local = InetSocketAddress(InetAddress.getByAddress(srcIp), srcPort)
+                      val remote = InetSocketAddress(InetAddress.getByAddress(dstIp), dstPort)
+                      val uid = cm.getConnectionOwnerUid(OsConstants.IPPROTO_UDP, local, remote)
+                      if (uid < 0) return "?"
+                      val pkgs = packageManager.getPackagesForUid(uid)
+                      if (pkgs != null && pkgs.isNotEmpty()) {
+                          val pkg = pkgs[0]
+                          return try {
+                              packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+                          } catch (e: Exception) {
+                              pkg
+                          }
+                      }
+                      return when (uid) {
+                          0 -> "root"
+                          1000 -> "system"
+                          else -> "uid $uid"
+                      }
+                  } catch (e: Exception) {
+                      return "?"
+                  }
+              }
+
+              private fun parseQuestion(q: ByteArray): Pair<String, String>? {
+                  if (q.size < 17) return null
+                  if (u16(q, 4) < 1) return null
+                  var i = 12
+                  val sb = StringBuilder()
+                  while (i < q.size) {
+                      val len = q[i].toInt() and 0xFF
+                      if (len == 0) {
+                          i++
+                          break
+                      }
+                      if ((len and 0xC0) != 0) return null
+                      if (i + 1 + len > q.size) return null
+                      if (sb.isNotEmpty()) sb.append('.')
+                      sb.append(String(q, i + 1, len, Charsets.UTF_8))
+                      i += 1 + len
+                  }
+                  if (i + 4 > q.size) return null
+                  val t = u16(q, i)
+                  val name = if (sb.isEmpty()) "." else sb.toString()
+                  return Pair(name, typeName(t))
+              }
+
+              private fun typeName(t: Int): String = when (t) {
+                  1 -> "A"
+                  2 -> "NS"
+                  5 -> "CNAME"
+                  6 -> "SOA"
+                  12 -> "PTR"
+                  15 -> "MX"
+                  16 -> "TXT"
+                  28 -> "AAAA"
+                  33 -> "SRV"
+                  64 -> "SVCB"
+                  65 -> "HTTPS"
+                  else -> "TYPE$t"
+              }
+
+              // ---------------------------------------------------------------- сборка пакетов
+
+              /** Ответ: от dstIp:dstPort (наш фиктивный DNS) к srcIp:srcPort (приложение). */
+              private fun writeUdp(
+                  out: FileOutputStream,
+                  srcIp: ByteArray,
+                  dstIp: ByteArray,
+                  srcPort: Int,
+                  dstPort: Int,
+                  payload: ByteArray
+              ) {
+                  val udpLen = 8 + payload.size
+                  val total = 20 + udpLen
+                  val r = ByteArray(total)
+                  r[0] = 0x45.toByte()
+                  putU16(r, 2, total)
+                  r[6] = 0x40.toByte()
+                  r[8] = 64.toByte()
+                  r[9] = 17.toByte()
+                  System.arraycopy(dstIp, 0, r, 12, 4)
+                  System.arraycopy(srcIp, 0, r, 16, 4)
+                  putU16(r, 10, checksum(r, 0, 20, 0L))
+
+                  putU16(r, 20, dstPort)
+                  putU16(r, 22, srcPort)
+                  putU16(r, 24, udpLen)
+                  System.arraycopy(payload, 0, r, 28, payload.size)
+                  var c = l4Checksum(r, 20, udpLen, 17)
+                  if (c == 0) c = 0xFFFF
+                  putU16(r, 26, c)
+
+                  synchronized(out) { out.write(r) }
+              }
+
+              /** RST в ответ на TCP SYN. */
+              private fun sendRst(p: ByteArray, ihl: Int, out: FileOutputStream) {
+                  val flags = p[ihl + 13].toInt() and 0xFF
+                  val isSyn = (flags and 0x02) != 0
+                  val isAck = (flags and 0x10) != 0
+                  if (!isSyn || isAck) return
+
+                  val seq = (u16(p, ihl + 4) shl 16) or u16(p, ihl + 6)
+                  val r = ByteArray(40)
+                  r[0] = 0x45.toByte()
+                  putU16(r, 2, 40)
+                  r[6] = 0x40.toByte()
+                  r[8] = 64.toByte()
+                  r[9] = 6.toByte()
+                  System.arraycopy(p, 16, r, 12, 4)
+                  System.arraycopy(p, 12, r, 16, 4)
+                  putU16(r, 10, checksum(r, 0, 20, 0L))
+
+                  putU16(r, 20, u16(p, ihl + 2))
+                  putU16(r, 22, u16(p, ihl))
+                  putU32(r, 24, 0)
+                  putU32(r, 28, seq + 1)
+                  r[32] = 0x50.toByte()
+                  r[33] = 0x14.toByte()
+                  putU16(r, 34, 0)
+                  putU16(r, 36, l4Checksum(r, 20, 20, 6))
+                  putU16(r, 38, 0)
+
+                  try {
+                      synchronized(out) { out.write(r) }
+                  } catch (e: Exception) {
+                  }
+              }
+
+              private fun checksum(data: ByteArray, off: Int, len: Int, initial: Long): Int {
+                  var sum = initial
+                  var i = off
+                  val end = off + len
+                  while (i + 1 < end) {
+                      sum += ((data[i].toInt() and 0xFF) shl 8) or (data[i + 1].toInt() and 0xFF)
+                      i += 2
+                  }
+                  if (i < end) sum += (data[i].toInt() and 0xFF) shl 8
+                  while ((sum shr 16) != 0L) {
+                      sum = (sum and 0xFFFFL) + (sum shr 16)
+                  }
+                  return (sum.inv() and 0xFFFFL).toInt()
+              }
+
+              private fun l4Checksum(pkt: ByteArray, l4Off: Int, l4Len: Int, proto: Int): Int {
+                  var sum = 0L
+                  var i = 12
+                  while (i < 20) {
+                      sum += u16(pkt, i)
+                      i += 2
+                  }
+                  sum += proto
+                  sum += l4Len
+                  return checksum(pkt, l4Off, l4Len, sum)
+              }
+          }
+
+          private fun u16(b: ByteArray, o: Int): Int =
+              ((b[o].toInt() and 0xFF) shl 8) or (b[o + 1].toInt() and 0xFF)
+
+          private fun putU16(b: ByteArray, o: Int, v: Int) {
+              b[o] = (v shr 8).toByte()
+              b[o + 1] = v.toByte()
+          }
+
+          private fun putU32(b: ByteArray, o: Int, v: Int) {
+              b[o] = (v ushr 24).toByte()
+              b[o + 1] = (v ushr 16).toByte()
+              b[o + 2] = (v ushr 8).toByte()
+              b[o + 3] = v.toByte()
+          }
+          DNSWATCH_EOF
+          cat > app/src/main/java/com/dnswatch/MainActivity.kt <<'DNSWATCH_EOF'
+          package com.dnswatch
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+
+              private lateinit var btn: Button
+              private lateinit var status: TextView
+              private lateinit var filter: EditText
+              private lateinit var adapter: RowAdapter
+              private var shown: List<DnsEntry> = emptyList()
+              private val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var pending = false
+              private val refreshRunnable = Runnable {
+                  pending = false
+                  refresh()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(12), dp(8), dp(12), dp(8))
+
+                  val title = TextView(this)
+                  title.text = "DnsWatch"
+                  title.textSize = 22f
+                  title.setTypeface(Typeface.DEFAULT_BOLD)
+
+                  status = TextView(this)
+                  status.textSize = 13f
+
+                  val bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.HORIZONTAL
+                  btn = Button(this)
+                  btn.setOnClickListener { toggle() }
+                  val clear = Button(this)
+                  clear.text = "Очистить"
+                  clear.setOnClickListener { DnsLog.clear() }
+                  bar.addView(btn)
+                  bar.addView(clear)
+
+                  filter = EditText(this)
+                  filter.hint = "Фильтр: домен или приложение"
+                  filter.setSingleLine(true)
+                  filter.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(s: Editable?) {
+                          refresh()
+                      }
+
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                  })
+
+                  val list = ListView(this)
+                  adapter = RowAdapter()
+                  list.adapter = adapter
+
+                  root.addView(title)
+                  root.addView(status)
+                  root.addView(bar)
+                  root.addView(filter)
+                  root.addView(
+                      list,
+                      LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                  )
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  DnsLog.listener = { handler.post { scheduleRefresh() } }
+                  refresh()
+              }
+
+              override fun onPause() {
+                  DnsLog.listener = null
+                  handler.removeCallbacks(refreshRunnable)
+                  pending = false
+                  super.onPause()
+              }
+
+              private fun scheduleRefresh() {
+                  if (!pending) {
+                      pending = true
+                      handler.postDelayed(refreshRunnable, 250)
+                  }
+              }
+
+              private fun refresh() {
+                  val q = filter.text.toString().trim().lowercase()
+                  val all = DnsLog.snapshot()
+                  shown = if (q.isEmpty()) all else all.filter {
+                      it.domain.lowercase().contains(q) || it.app.lowercase().contains(q)
+                  }
+                  adapter.notifyDataSetChanged()
+                  btn.text = if (DnsLog.running) "Остановить" else "Запустить"
+                  status.text = (if (DnsLog.running) "● Работает" else "○ Остановлено") +
+                          " · записей: " + all.size
+              }
+
+              private fun toggle() {
+                  if (DnsLog.running) {
+                      startService(Intent(this, DnsVpnService::class.java).setAction(DnsVpnService.ACTION_STOP))
+                  } else {
+                      val i = VpnService.prepare(this)
+                      if (i != null) startActivityForResult(i, 1) else startVpn()
+                  }
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK) startVpn()
+              }
+
+              private fun startVpn() {
+                  startService(Intent(this, DnsVpnService::class.java))
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun makeRow(): LinearLayout {
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.VERTICAL
+                  row.setPadding(dp(4), dp(6), dp(4), dp(6))
+                  val t1 = TextView(this)
+                  t1.textSize = 15f
+                  t1.setTypeface(Typeface.DEFAULT_BOLD)
+                  val t2 = TextView(this)
+                  t2.textSize = 12f
+                  t2.setTextColor(Color.GRAY)
+                  row.addView(t1)
+                  row.addView(t2)
+                  return row
+              }
+
+              inner class RowAdapter : BaseAdapter() {
+                  override fun getCount(): Int = shown.size
+                  override fun getItem(position: Int): Any = shown[position]
+                  override fun getItemId(position: Int): Long = position.toLong()
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                      val v = convertView as? LinearLayout ?: makeRow()
+                      val e = shown[position]
+                      (v.getChildAt(0) as TextView).text = e.domain
+                      (v.getChildAt(1) as TextView).text =
+                          fmt.format(Date(e.time)) + " · " + e.type + " · " + e.app
+                      return v
+                  }
+              }
+          }
+          DNSWATCH_EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk DnsWatch.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DnsWatch-apk
+          path: DnsWatch.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: DnsWatch build ${{ github.run_number }}
+          files: DnsWatch.apk
